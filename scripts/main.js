@@ -38,6 +38,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const emptyRow = [];
   let currentData = null;
   let previewCache = null;
+  let importGeneration = 0;
   let excelWorker = null;
   let excelChain = Promise.resolve();
 
@@ -175,10 +176,52 @@ document.addEventListener("DOMContentLoaded", () => {
     return { text: parts.join(""), valid };
   }
 
+  function declaredDelimiter(text, start) {
+    if (text.slice(start, start + 4) !== "sep=" || start + 4 >= text.length) return null;
+    const delimiter = text.charCodeAt(start + 4);
+    const after = start + 5;
+    const code = text.charCodeAt(after);
+    if (after < text.length && code !== 10 && code !== 13) return null;
+    let next = after;
+    if (code === 13) next++;
+    if (text.charCodeAt(next) === 10) next++;
+    return { delimiter, next };
+  }
+
+  function guessDelimiter(text) {
+    const counts = [0, 0, 0, 0];
+    const codes = [44, 9, 59, 124];
+    let quoted = false;
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      if (code === 34) {
+        if (quoted && text.charCodeAt(i + 1) === 34) {
+          i++;
+          continue;
+        }
+        quoted = !quoted;
+        continue;
+      }
+      if (quoted) continue;
+      if (code === 44) counts[0]++;
+      else if (code === 9) counts[1]++;
+      else if (code === 59) counts[2]++;
+      else if (code === 124) counts[3]++;
+    }
+    let best = 0;
+    for (let i = 1; i < counts.length; i++) {
+      if (counts[i] > counts[best]) best = i;
+    }
+    return codes[best];
+  }
+
   function parseCsv(text) {
+    const bom = text.charCodeAt(0) === 0xfeff ? 1 : 0;
+    const declared = declaredDelimiter(text, bom);
+    const delimiter = declared ? declared.delimiter : guessDelimiter(text);
     const rows = [];
     let row = [];
-    let i = 0;
+    let i = declared ? declared.next : 0;
     const n = text.length;
     const finishRow = () => {
       rows.push(row);
@@ -207,11 +250,11 @@ document.addEventListener("DOMContentLoaded", () => {
       } else {
         const start = i;
         let code = text.charCodeAt(i);
-        while (i < n && code !== 44 && code !== 10 && code !== 13) code = text.charCodeAt(++i);
+        while (i < n && code !== delimiter && code !== 10 && code !== 13) code = text.charCodeAt(++i);
         row.push(text.slice(start, i));
       }
       const code = text.charCodeAt(i);
-      if (code === 44) {
+      if (code === delimiter) {
         i++;
         continue;
       }
@@ -232,7 +275,7 @@ document.addEventListener("DOMContentLoaded", () => {
       }
       const start = i;
       let extra = code;
-      while (i < n && extra !== 44 && extra !== 10 && extra !== 13) extra = text.charCodeAt(++i);
+      while (i < n && extra !== delimiter && extra !== 10 && extra !== 13) extra = text.charCodeAt(++i);
       row[row.length - 1] += text.slice(start, i);
     }
     if (row.length) rows.push(row);
@@ -421,6 +464,7 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   async function handleFile(file) {
+    let generation = 0;
     try {
       if (!file) {
         showStatus("error", "No file selected.");
@@ -431,24 +475,29 @@ document.addEventListener("DOMContentLoaded", () => {
         showStatus("error", "Please select a valid Excel or CSV file.");
         return;
       }
+      generation = ++importGeneration;
       fileName.textContent = `Selected file: ${file.name}`;
 
       let allRows;
       if (lowerName.endsWith(".csv")) {
         const text = await file.text();
+        if (generation !== importGeneration) return;
         if (!text.trim()) throw new Error("File is empty");
         allRows = parseCsv(text);
       } else {
         allRows = await rowsFromExcel(await file.arrayBuffer());
+        if (generation !== importGeneration) return;
       }
       const headers = allRows[0] || [];
       if (headers.length === 0) throw new Error("No headers found in file");
+      if (generation !== importGeneration) return;
 
       currentData = allRows.slice(1);
       previewCache = null;
       populateColumnSelector(headers);
       updateDataPreview();
     } catch (error) {
+      if (!generation || generation !== importGeneration) return;
       currentData = null;
       previewCache = null;
       dataPreview.classList.add("hidden");
