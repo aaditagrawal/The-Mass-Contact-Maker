@@ -1,13 +1,28 @@
-// Original browser export helpers. No spreadsheet parsing or contact formatting lives here.
+// Browser downloads and an original UTF-8 STORE ZIP writer.
 globalThis.ContactFiles = (() => {
   const encoder = new TextEncoder();
   const max32 = 0xffffffff;
-  const crcTable = Uint32Array.from({ length: 256 }, (_, value) => {
-    for (let bit = 0; bit < 8; bit++) {
-      value = (value >>> 1) ^ (value & 1 ? 0xedb88320 : 0);
+  const crcTables = Array.from({ length: 8 }, () => new Uint32Array(256));
+  for (let value = 0; value < 256; value++) {
+    let crc = value;
+    for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+    crcTables[0][value] = crc >>> 0;
+  }
+  for (let value = 0; value < 256; value++) {
+    let crc = crcTables[0][value];
+    for (let table = 1; table < 8; table++) {
+      crc = crcTables[0][crc & 255] ^ (crc >>> 8);
+      crcTables[table][value] = crc >>> 0;
     }
-    return value >>> 0;
-  });
+  }
+  const t0 = crcTables[0];
+  const t1 = crcTables[1];
+  const t2 = crcTables[2];
+  const t3 = crcTables[3];
+  const t4 = crcTables[4];
+  const t5 = crcTables[5];
+  const t6 = crcTables[6];
+  const t7 = crcTables[7];
 
   function downloadBlob(blob, filename) {
     const link = document.createElement("a");
@@ -47,6 +62,18 @@ globalThis.ContactFiles = (() => {
     });
   }
 
+  function crc32Update(crc, bytes, start, end) {
+    let index = start;
+    const fastEnd = end - 7;
+    for (; index < fastEnd; index += 8) {
+      crc ^= bytes[index] | (bytes[index + 1] << 8) | (bytes[index + 2] << 16) | (bytes[index + 3] << 24);
+      crc = t7[crc & 255] ^ t6[(crc >>> 8) & 255] ^ t5[(crc >>> 16) & 255] ^ t4[(crc >>> 24) & 255]
+        ^ t3[bytes[index + 4]] ^ t2[bytes[index + 5]] ^ t1[bytes[index + 6]] ^ t0[bytes[index + 7]];
+    }
+    for (; index < end; index++) crc = (crc >>> 8) ^ t0[(crc ^ bytes[index]) & 255];
+    return crc >>> 0;
+  }
+
   async function createZip(files) {
     const entries = new Map();
     for (const { name, content } of files) {
@@ -84,27 +111,29 @@ globalThis.ContactFiles = (() => {
         throw new Error("A batch filename is too long for ZIP export");
       }
       const chunks = [];
-      let dataSize = 0;
       let crc = max32;
-      for (let start = 0; start < content.length;) {
-        let end = Math.min(start + 65536, content.length);
-        // Never split a UTF-16 surrogate pair across independently encoded chunks.
-        const last = content.charCodeAt(end - 1);
-        if (end < content.length && last >= 0xd800 && last <= 0xdbff) end--;
-        const data = encoder.encode(content.slice(start, end));
-        for (let index = 0; index < data.length; index++) {
-          crc = (crc >>> 8) ^ crcTable[(crc ^ data[index]) & 255];
+      if (content) {
+        // Keep each encoded slice on a UTF-16 boundary so surrogate pairs stay intact.
+        for (let start = 0; start < content.length;) {
+          let end = Math.min(start + 65536, content.length);
+          const last = content.charCodeAt(end - 1);
+          if (end < content.length && last >= 0xd800 && last <= 0xdbff) end--;
+          const data = encoder.encode(content.slice(start, end));
+          crc = crc32Update(crc, data, 0, data.length);
+          chunks.push(data);
+          start = end;
+          if (Date.now() >= yieldAt) {
+            await yieldToBrowser();
+            yieldAt = Date.now() + 2;
+          }
         }
-        chunks.push(data);
-        dataSize += data.length;
-        start = end;
-        if (Date.now() >= yieldAt) {
-          await yieldToBrowser();
-          yieldAt = Date.now() + 2;
-        }
+        crc = (crc ^ max32) >>> 0;
+      } else {
+        crc = 0;
       }
-      crc = (crc ^ max32) >>> 0;
 
+      let dataSize = 0;
+      for (const chunk of chunks) dataSize += chunk.length;
       const largeSize = dataSize >= max32;
       const largeOffset = offset >= max32;
       const localExtraSize = largeSize ? 20 : 0;

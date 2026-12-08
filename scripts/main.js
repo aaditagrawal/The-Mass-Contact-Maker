@@ -25,27 +25,344 @@ document.addEventListener("DOMContentLoaded", () => {
   const validPhonesSpan = document.getElementById("valid-phones");
   const previewList = document.getElementById("preview-list");
 
+  const excelOptions = {
+    type: "array",
+    dense: true,
+    cellFormula: false,
+    cellHTML: false,
+    cellStyles: false,
+    cellNF: false,
+    cellDates: false,
+    bookVBA: false,
+  };
+  const emptyRow = [];
   let currentData = null;
+  let previewCache = null;
+  let importGeneration = 0;
+  let excelWorker = null;
+  let excelChain = Promise.resolve();
 
   function columnLabel(index) {
-    let label = '';
+    let label = "";
     for (let n = index + 1; n > 0; n = Math.floor((n - 1) / 26)) {
-      label = String.fromCharCode(65 + (n - 1) % 26) + label;
+      label = String.fromCharCode(65 + ((n - 1) % 26)) + label;
     }
     return label;
   }
 
   function escapeVcard(value) {
-    return String(value).replace(/\\/g, '\\\\').replace(/\r\n|\r|\n/g, '\\n')
-      .replace(/;/g, '\\;').replace(/,/g, '\\,');
+    const text = String(value);
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      if (code === 92 || code === 59 || code === 44 || code === 10 || code === 13) {
+        let out = text.slice(0, i);
+        for (; i < text.length; i++) {
+          const char = text[i];
+          if (char === "\\") out += "\\\\";
+          else if (char === "\n") out += "\\n";
+          else if (char === "\r") {
+            if (text[i + 1] === "\n") i++;
+            out += "\\n";
+          } else if (char === ";") out += "\\;";
+          else if (char === ",") out += "\\,";
+          else out += char;
+        }
+        return out;
+      }
+    }
+    return text;
   }
 
   function formatPhone(value, countryCode) {
     const raw = String(value).trim();
-    if (raw.startsWith('+')) return '+' + raw.replace(/\D/g, '');
-    if (raw.startsWith('00')) return '+' + raw.slice(2).replace(/\D/g, '');
-    const national = raw.replace(/\D/g, '');
-    return countryCode ? countryCode + national.replace(/^0+/, '') : national;
+    if (raw.startsWith("+")) return "+" + raw.replace(/\D/g, "");
+    if (raw.startsWith("00")) return "+" + raw.slice(2).replace(/\D/g, "");
+    const national = raw.replace(/\D/g, "");
+    return countryCode ? countryCode + national.replace(/^0+/, "") : national;
+  }
+
+  function validatePhoneNumber(number) {
+    if (!number) return false;
+    const text = String(number);
+    let digits = 0;
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      if (code >= 48 && code <= 57 && ++digits >= 10) return true;
+    }
+    return false;
+  }
+
+  function sanitizeGroup(name) {
+    return name.replace(/[<>:"/\\|?*]/g, "_");
+  }
+
+  function checkedValue(radios, fallback) {
+    for (let i = 0; i < radios.length; i++) {
+      if (radios[i].checked) return radios[i].value;
+    }
+    return fallback;
+  }
+
+  function optionalColumn(selector) {
+    return selector && selector.value !== "" ? parseInt(selector.value, 10) : null;
+  }
+
+  function fieldText(row, index) {
+    if (index == null) return "";
+    const value = row[index];
+    return value ? String(value).trim() : "";
+  }
+
+  function contactNames(position, strategy, group, firstName, lastName) {
+    const sequential = `${group}_${String(position).padStart(3, "0")}`;
+    if (strategy === "sequential") return { firstName: sequential, lastName: "", displayName: sequential };
+    if (strategy === "mixed") {
+      return {
+        firstName: sequential,
+        lastName,
+        displayName: lastName ? `${sequential} ${lastName}` : sequential,
+      };
+    }
+    if (firstName || lastName) {
+      return { firstName, lastName, displayName: `${firstName} ${lastName}`.trim() };
+    }
+    return { firstName: sequential, lastName: "", displayName: sequential };
+  }
+
+  function successMessage(valid, total, strategy) {
+    const strategyText = strategy === "sequential"
+      ? "with sequential numbering"
+      : strategy === "mixed"
+        ? "with mixed naming (group + sequential first names, column last names)"
+        : "using column data";
+    return `Successfully created VCF with ${valid} contacts ${strategyText} out of ${total} total records.`;
+  }
+
+  function renderCard(names, phone, naming, email) {
+    let card = `BEGIN:VCARD\nVERSION:3.0\nN:${escapeVcard(names.lastName)};${escapeVcard(names.firstName)};;;\nFN:${escapeVcard(names.displayName)}\nTEL;TYPE=CELL:${formatPhone(phone, naming.country)}\n`;
+    if (email) card += `EMAIL:${escapeVcard(email)}\n`;
+    card += `X-WhatsApp-Group:${naming.escapedGroup}\nEND:VCARD\n\n`;
+    return card;
+  }
+
+  function makeNaming(groupName) {
+    const group = sanitizeGroup(groupName);
+    return {
+      strategy: checkedValue(namingStrategyRadios, "use-columns"),
+      country: countryCodeSelector.value,
+      group,
+      escapedGroup: escapeVcard(group),
+    };
+  }
+
+  function writeRows(rows, start, end, cols, naming) {
+    const parts = [];
+    let valid = 0;
+    for (let index = start; index < end; index++) {
+      const row = rows[index];
+      const list = Array.isArray(row) ? row : emptyRow;
+      const phone = list[cols.phone];
+      if (!validatePhoneNumber(phone)) continue;
+      const names = contactNames(
+        index + 1,
+        naming.strategy,
+        naming.group,
+        fieldText(list, cols.first),
+        fieldText(list, cols.last),
+      );
+      parts.push(renderCard(names, phone, naming, fieldText(list, cols.email)));
+      valid++;
+    }
+    return { text: parts.join(""), valid };
+  }
+
+  function declaredDelimiter(text, start) {
+    if (text.slice(start, start + 4) !== "sep=" || start + 4 >= text.length) return null;
+    const delimiter = text.charCodeAt(start + 4);
+    const after = start + 5;
+    const code = text.charCodeAt(after);
+    if (after < text.length && code !== 10 && code !== 13) return null;
+    let next = after;
+    if (code === 13) next++;
+    if (text.charCodeAt(next) === 10) next++;
+    return { delimiter, next };
+  }
+
+  function guessDelimiter(text) {
+    const counts = [0, 0, 0, 0];
+    const codes = [44, 9, 59, 124];
+    let quoted = false;
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      if (code === 34) {
+        if (quoted && text.charCodeAt(i + 1) === 34) {
+          i++;
+          continue;
+        }
+        quoted = !quoted;
+        continue;
+      }
+      if (quoted) continue;
+      if (code === 44) counts[0]++;
+      else if (code === 9) counts[1]++;
+      else if (code === 59) counts[2]++;
+      else if (code === 124) counts[3]++;
+    }
+    let best = 0;
+    for (let i = 1; i < counts.length; i++) {
+      if (counts[i] > counts[best]) best = i;
+    }
+    return codes[best];
+  }
+
+  function parseCsv(text) {
+    const bom = text.charCodeAt(0) === 0xfeff ? 1 : 0;
+    const declared = declaredDelimiter(text, bom);
+    const delimiter = declared ? declared.delimiter : guessDelimiter(text);
+    const rows = [];
+    let row = [];
+    let i = declared ? declared.next : 0;
+    const n = text.length;
+    const finishRow = () => {
+      rows.push(row);
+      row = [];
+    };
+    while (i < n) {
+      if (text.charCodeAt(i) === 34) {
+        i++;
+        const parts = [];
+        let start = i;
+        while (i < n) {
+          if (text.charCodeAt(i) === 34) {
+            parts.push(text.slice(start, i));
+            if (text.charCodeAt(i + 1) === 34) {
+              parts.push('"');
+              i += 2;
+              start = i;
+              continue;
+            }
+            i++;
+            break;
+          }
+          i++;
+        }
+        row.push(parts.length === 1 ? parts[0] : parts.join(""));
+      } else {
+        const start = i;
+        let code = text.charCodeAt(i);
+        while (i < n && code !== delimiter && code !== 10 && code !== 13) code = text.charCodeAt(++i);
+        row.push(text.slice(start, i));
+      }
+      const code = text.charCodeAt(i);
+      if (code === delimiter) {
+        i++;
+        continue;
+      }
+      if (code === 13) {
+        i++;
+        if (text.charCodeAt(i) === 10) i++;
+        finishRow();
+        continue;
+      }
+      if (code === 10) {
+        i++;
+        finishRow();
+        continue;
+      }
+      if (i >= n) {
+        finishRow();
+        break;
+      }
+      const start = i;
+      let extra = code;
+      while (i < n && extra !== delimiter && extra !== 10 && extra !== 13) extra = text.charCodeAt(++i);
+      row[row.length - 1] += text.slice(start, i);
+    }
+    if (row.length) rows.push(row);
+    let width = 0;
+    let ragged = false;
+    for (let r = 0; r < rows.length; r++) {
+      const length = rows[r].length;
+      if (length > width) {
+        if (width) ragged = true;
+        width = length;
+      } else if (length < width) ragged = true;
+    }
+    if (ragged) {
+      for (let r = 0; r < rows.length; r++) {
+        const current = rows[r];
+        while (current.length < width) current.push("");
+      }
+    }
+    return rows;
+  }
+
+  function nativeWorker() {
+    return typeof Worker === "function" && String(Worker).includes("[native code]");
+  }
+
+  function loadXlsx() {
+    if (typeof XLSX !== "undefined") return Promise.resolve();
+    if (!loadXlsx.promise) {
+      loadXlsx.promise = new Promise((resolve, reject) => {
+        const script = document.createElement("script");
+        script.src = new URL("lib/xlsx.full.min.js", document.baseURI).href;
+        script.onload = () => {
+          if (typeof XLSX === "undefined") reject(new Error("Excel parser failed to start"));
+          else resolve();
+        };
+        script.onerror = () => reject(new Error("Could not load the Excel parser"));
+        document.head.appendChild(script);
+      });
+    }
+    return loadXlsx.promise;
+  }
+
+  function rowsFromExcelLocal(data) {
+    const workbook = XLSX.read(data, excelOptions);
+    if (!workbook.SheetNames.length) throw new Error("Excel file contains no sheets");
+    return XLSX.utils.sheet_to_json(workbook.Sheets[workbook.SheetNames[0]], { header: 1 });
+  }
+
+  function readExcelOnWorker(data) {
+    const run = () => new Promise((resolve, reject) => {
+      const worker = excelWorker || (excelWorker = new Worker(new URL("scripts/xlsx-worker.js", document.baseURI)));
+      const cleanup = () => {
+        worker.removeEventListener("message", onMessage);
+        worker.removeEventListener("error", onError);
+      };
+      const onMessage = event => {
+        cleanup();
+        if (event.data && event.data.error) reject(new Error(event.data.error));
+        else resolve(event.data.rows);
+      };
+      const onError = () => {
+        cleanup();
+        excelWorker = null;
+        worker.terminate();
+        reject(new Error("Could not read the Excel file"));
+      };
+      worker.addEventListener("message", onMessage);
+      worker.addEventListener("error", onError);
+      worker.postMessage(data);
+    });
+    const job = excelChain.then(run, run);
+    excelChain = job.then(() => {}, () => {});
+    return job;
+  }
+
+  async function rowsFromExcel(data) {
+    if (nativeWorker()) {
+      try {
+        return await readExcelOnWorker(data);
+      } catch (error) {
+        if (error.message !== "Could not read the Excel file") throw error;
+        await loadXlsx();
+      }
+    } else if (typeof XLSX === "undefined") {
+      await loadXlsx();
+    }
+    return rowsFromExcelLocal(data);
   }
 
   if (
@@ -71,44 +388,33 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function populateColumnSelector(headers) {
     try {
-      if (!Array.isArray(headers)) {
-        throw new Error("Invalid headers format");
-      }
-
-      const selectors = [
-        phoneColumnSelector,
-        firstNameColumnSelector, 
-        lastNameColumnSelector,
-        emailColumnSelector
-      ];
-
+      if (!Array.isArray(headers)) throw new Error("Invalid headers format");
+      const selectors = [phoneColumnSelector, firstNameColumnSelector, lastNameColumnSelector, emailColumnSelector];
       const placeholders = [
         "Select Phone Number Column",
         "Select First Name Column (Optional)",
-        "Select Last Name Column (Optional)", 
-        "Select Email Column (Optional)"
+        "Select Last Name Column (Optional)",
+        "Select Email Column (Optional)",
       ];
-
-      selectors.forEach((selector, selectorIndex) => {
-        if (selector) {
-          selector.innerHTML = `<option value="">${placeholders[selectorIndex]}</option>`;
-          
-          for (let i = 0; i < headers.length; i++) {
-            const option = document.createElement("option");
-            option.value = i;
-            const columnLetter = columnLabel(i);
-            const header = headers[i] ? ` (${headers[i]})` : "";
-            option.textContent = `Column ${columnLetter}${header}`;
-            selector.appendChild(option);
-          }
-        }
-      });
+      const fragment = document.createDocumentFragment();
+      for (let i = 0; i < headers.length; i++) {
+        const option = document.createElement("option");
+        option.value = String(i);
+        const header = headers[i] ? ` (${headers[i]})` : "";
+        option.textContent = `Column ${columnLabel(i)}${header}`;
+        fragment.appendChild(option);
+      }
+      for (let selectorIndex = 0; selectorIndex < selectors.length; selectorIndex++) {
+        const selector = selectors[selectorIndex];
+        if (!selector) continue;
+        const placeholder = document.createElement("option");
+        placeholder.value = "";
+        placeholder.textContent = placeholders[selectorIndex];
+        selector.replaceChildren(placeholder, fragment.cloneNode(true));
+      }
     } catch (error) {
       console.error("Error populating column selector:", error);
-      showStatus(
-        "error",
-        `Error setting up column selection options: ${error.message}`,
-      );
+      showStatus("error", `Error setting up column selection options: ${error.message}`);
     }
   }
 
@@ -128,8 +434,7 @@ document.addEventListener("DOMContentLoaded", () => {
     e.preventDefault();
     e.stopPropagation();
     dropZone.classList.remove("active");
-    const file = e.dataTransfer.files[0];
-    handleFile(file);
+    handleFile(e.dataTransfer.files[0]);
   });
 
   dropZone.addEventListener("click", () => {
@@ -138,9 +443,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   fileInput.addEventListener("change", (e) => {
     const file = e.target.files[0];
-    if (file) {
-      handleFile(file);
-    }
+    if (file) handleFile(file);
   });
 
   advancedToggle.addEventListener("click", () => {
@@ -152,12 +455,8 @@ document.addEventListener("DOMContentLoaded", () => {
       try {
         rangeOptions.classList.add("hidden");
         batchOptions.classList.add("hidden");
-
-        if (e.target.value === "range") {
-          rangeOptions.classList.remove("hidden");
-        } else if (e.target.value === "batch") {
-          batchOptions.classList.remove("hidden");
-        }
+        if (e.target.value === "range") rangeOptions.classList.remove("hidden");
+        else if (e.target.value === "batch") batchOptions.classList.remove("hidden");
       } catch (error) {
         console.error("Error handling batch type change:", error);
       }
@@ -165,267 +464,147 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   async function handleFile(file) {
+    let generation = 0;
     try {
       if (!file) {
         showStatus("error", "No file selected.");
         return;
       }
-
-      const validExtensions = [".xlsx", ".xls", ".csv"];
-      const hasValidExtension = validExtensions.some((ext) =>
-        file.name.toLowerCase().endsWith(ext),
-      );
-
-      if (!hasValidExtension) {
+      const lowerName = file.name.toLowerCase();
+      if (!lowerName.endsWith(".xlsx") && !lowerName.endsWith(".xls") && !lowerName.endsWith(".csv")) {
         showStatus("error", "Please select a valid Excel or CSV file.");
         return;
       }
-
+      generation = ++importGeneration;
       fileName.textContent = `Selected file: ${file.name}`;
 
-      let headers, rawData;
-      if (file.name.toLowerCase().endsWith(".csv")) {
+      let allRows;
+      if (lowerName.endsWith(".csv")) {
         const text = await file.text();
-        if (!text.trim()) {
-          throw new Error("File is empty");
-        }
-        // SheetJS handles quoted commas, escaped quotes, and multiline CSV cells.
-        const workbook = XLSX.read(text, { type: 'string', raw: true });
-        const allRows = XLSX.utils.sheet_to_json(workbook.Sheets[workbook.SheetNames[0]], { header: 1, defval: '' });
-        headers = allRows[0] || [];
-        rawData = allRows.slice(1);
+        if (generation !== importGeneration) return;
+        if (!text.trim()) throw new Error("File is empty");
+        allRows = parseCsv(text);
       } else {
-        const data = await file.arrayBuffer();
-        const workbook = XLSX.read(data);
-        if (!workbook.SheetNames.length) {
-          throw new Error("Excel file contains no sheets");
-        }
-        const worksheet = workbook.Sheets[workbook.SheetNames[0]];
-        const allRows = XLSX.utils.sheet_to_json(worksheet, { header: 1 });
-        headers = allRows[0] || [];
-        rawData = allRows.slice(1);
+        allRows = await rowsFromExcel(await file.arrayBuffer());
+        if (generation !== importGeneration) return;
       }
+      const headers = allRows[0] || [];
+      if (headers.length === 0) throw new Error("No headers found in file");
+      if (generation !== importGeneration) return;
 
-      if (headers.length === 0) {
-        throw new Error("No headers found in file");
-      }
-
-      currentData = rawData;
+      currentData = allRows.slice(1);
+      previewCache = null;
       populateColumnSelector(headers);
-      
       updateDataPreview();
     } catch (error) {
+      if (!generation || generation !== importGeneration) return;
       currentData = null;
+      previewCache = null;
       dataPreview.classList.add("hidden");
       console.error("File processing error:", error);
-      showStatus(
-        "error",
-        `Error reading file: ${error.message || "Unknown error occurred"}`,
-      );
+      showStatus("error", `Error reading file: ${error.message || "Unknown error occurred"}`);
     }
   }
 
   [phoneColumnSelector, firstNameColumnSelector, lastNameColumnSelector, emailColumnSelector].forEach(selector => {
-    selector?.addEventListener('change', updateDataPreview);
+    selector?.addEventListener("change", updateDataPreview);
   });
-  namingStrategyRadios.forEach(radio => radio.addEventListener('change', updateDataPreview));
-  groupNameInput.addEventListener('input', updateDataPreview);
+  namingStrategyRadios.forEach(radio => radio.addEventListener("change", updateDataPreview));
+  groupNameInput.addEventListener("input", updateDataPreview);
 
-  function validatePhoneNumber(number) {
-    if (!number) return false;
-    try {
-      const cleaned = number.toString().replace(/\D/g, "");
-      return cleaned.length >= 10 && /^\d+$/.test(cleaned);
-    } catch (error) {
-      console.error("Phone validation error:", error);
-      return false;
+  function previewModel() {
+    const phoneColumn = phoneColumnSelector.value;
+    if (!phoneColumn) return null;
+    if (previewCache && previewCache.phoneColumn === phoneColumn && previewCache.data === currentData) return previewCache;
+    const phoneIndex = parseInt(phoneColumn, 10);
+    const samples = [];
+    let valid = 0;
+    for (let index = 0; index < currentData.length; index++) {
+      const row = currentData[index];
+      if (!Array.isArray(row) || row.length <= phoneIndex) continue;
+      if (!validatePhoneNumber(row[phoneIndex])) continue;
+      valid++;
+      if (samples.length < 5) samples.push({ row, index });
     }
+    previewCache = { phoneColumn, data: currentData, phoneIndex, total: currentData.length, valid, samples, signature: null };
+    return previewCache;
   }
 
   function updateDataPreview() {
     if (!currentData || !dataPreview) return;
-
-    const phoneColumn = phoneColumnSelector.value;
-    if (!phoneColumn) {
-      dataPreview.classList.add('hidden');
+    const model = previewModel();
+    if (!model) {
+      dataPreview.classList.add("hidden");
       return;
     }
-
-    const phoneColumnIndex = parseInt(phoneColumn);
-    const firstNameColumnIndex = firstNameColumnSelector.value ? parseInt(firstNameColumnSelector.value) : null;
-    const lastNameColumnIndex = lastNameColumnSelector.value ? parseInt(lastNameColumnSelector.value) : null;
-    const emailColumnIndex = emailColumnSelector.value ? parseInt(emailColumnSelector.value) : null;
-    
-    // Get selected naming strategy
-    const namingStrategy = document.querySelector('input[name="naming-strategy"]:checked')?.value || 'use-columns';
-
-    let validPhones = 0;
-    const sampleContacts = [];
-
-    currentData.forEach((row, index) => {
-      if (Array.isArray(row) && row.length > phoneColumnIndex) {
-        const phone = row[phoneColumnIndex];
-        if (validatePhoneNumber(phone)) {
-          validPhones++;
-          
-          if (sampleContacts.length < 5) {
-            let firstName = '';
-            let lastName = '';
-            let displayName = '';
-            // Always use a 3-digit sequence for numbering (e.g., 001, 042, 999)
-            const paddedIndex = String(index + 1).padStart(3, '0');
-            
-            if (namingStrategy === 'sequential') {
-              // Use sequential numbering with group name
-              const groupName = groupNameInput.value.trim() || 'Contact';
-              const sanitizedGroupName = groupName.replace(/[<>:"\/\\|?*]/g, "_");
-              firstName = `${sanitizedGroupName}_${paddedIndex}`;
-              lastName = '';
-              displayName = firstName;
-            } else if (namingStrategy === 'mixed') {
-              // Mixed: Group name + number as first name, column data as last name
-              const groupName = groupNameInput.value.trim() || 'Contact';
-              const sanitizedGroupName = groupName.replace(/[<>:"\/\\|?*]/g, "_");
-              firstName = `${sanitizedGroupName}_${paddedIndex}`;
-              lastName = lastNameColumnIndex !== null ? (row[lastNameColumnIndex] || '').toString().trim() : '';
-              displayName = lastName ? `${firstName} ${lastName}` : firstName;
-            } else {
-              // Use column data
-              firstName = firstNameColumnIndex !== null ? (row[firstNameColumnIndex] || '').toString().trim() : '';
-              lastName = lastNameColumnIndex !== null ? (row[lastNameColumnIndex] || '').toString().trim() : '';
-              
-              if (firstName || lastName) {
-                displayName = `${firstName} ${lastName}`.trim();
-              } else {
-                const groupName = groupNameInput.value.trim() || 'Contact';
-                const sanitizedGroupName = groupName.replace(/[<>:"\/\\|?*]/g, "_");
-                displayName = `${sanitizedGroupName}_${paddedIndex}`;
-              }
-            }
-            
-            const email = emailColumnIndex !== null ? row[emailColumnIndex] || '' : '';
-            
-            sampleContacts.push({
-              phone: phone,
-              email: email,
-              displayName: displayName,
-            });
-          }
-        }
-      }
-    });
-
-    totalRowsSpan.textContent = currentData.length;
-    validPhonesSpan.textContent = validPhones;
-
-    previewList.innerHTML = '';
-    sampleContacts.forEach(contact => {
-      const div = document.createElement('div');
-      div.className = 'preview-contact';
-      
-      for (const [className, value] of [
-        ['contact-name', contact.displayName], ['contact-phone', contact.phone], ['contact-email', contact.email]
-      ]) {
+    const strategy = checkedValue(namingStrategyRadios, "use-columns");
+    const group = sanitizeGroup(groupNameInput.value.trim() || "Contact");
+    const firstIndex = optionalColumn(firstNameColumnSelector);
+    const lastIndex = optionalColumn(lastNameColumnSelector);
+    const emailIndex = optionalColumn(emailColumnSelector);
+    const lines = [];
+    for (let i = 0; i < model.samples.length; i++) {
+      const sample = model.samples[i];
+      const names = contactNames(
+        sample.index + 1,
+        strategy,
+        group,
+        fieldText(sample.row, firstIndex),
+        fieldText(sample.row, lastIndex),
+      );
+      lines.push(names.displayName, sample.row[model.phoneIndex], emailIndex == null ? "" : (sample.row[emailIndex] || ""));
+    }
+    const signature = `${model.total}\n${model.valid}\n${lines.join("\n")}`;
+    if (model.signature === signature && !dataPreview.classList.contains("hidden")) return;
+    model.signature = signature;
+    totalRowsSpan.textContent = model.total;
+    validPhonesSpan.textContent = model.valid;
+    const fragment = document.createDocumentFragment();
+    for (let i = 0; i < model.samples.length; i++) {
+      const base = i * 3;
+      const div = document.createElement("div");
+      div.className = "preview-contact";
+      const fields = [["contact-name", lines[base]], ["contact-phone", lines[base + 1]], ["contact-email", lines[base + 2]]];
+      for (let fieldIndex = 0; fieldIndex < fields.length; fieldIndex++) {
+        const value = fields[fieldIndex][1];
         if (!value) continue;
-        const field = document.createElement('div');
-        field.className = className;
+        const field = document.createElement("div");
+        field.className = fields[fieldIndex][0];
         field.textContent = String(value);
         div.appendChild(field);
       }
-      previewList.appendChild(div);
-    });
-
-    dataPreview.classList.remove('hidden');
+      fragment.appendChild(div);
+    }
+    previewList.replaceChildren(fragment);
+    dataPreview.classList.remove("hidden");
   }
 
   function createVcfContacts(contactsData, startIndex = 0) {
     if (!Array.isArray(contactsData) || contactsData.length === 0) {
       throw new Error("No valid contact data provided");
     }
-
-    let vcf = "";
-    let validContacts = 0;
     const groupName = groupNameInput.value.trim();
-    const countryCode = countryCodeSelector.value;
-    const namingStrategy = document.querySelector('input[name="naming-strategy"]:checked')?.value || 'use-columns';
-
-    if (!groupName) {
-      throw new Error("Group name is required");
+    if (!groupName) throw new Error("Group name is required");
+    const naming = makeNaming(groupName);
+    const parts = [];
+    let valid = 0;
+    for (let index = 0; index < contactsData.length; index++) {
+      const contact = contactsData[index] || {};
+      if (!validatePhoneNumber(contact.phone)) continue;
+      const names = contactNames(
+        startIndex + index + 1,
+        naming.strategy,
+        naming.group,
+        contact.firstName || "",
+        contact.lastName || "",
+      );
+      const email = contact.email ? String(contact.email).trim() : "";
+      parts.push(renderCard(names, contact.phone, naming, email));
+      valid++;
     }
-
-    contactsData.forEach((contact, index) => {
-      if (validatePhoneNumber(contact.phone)) {
-        try {
-          const contactIndex = startIndex + index + 1;
-          // Always use a 3-digit sequence for numbering (e.g., 001, 042, 999)
-          const paddedIndex = String(contactIndex).padStart(3, '0');
-          const sanitizedGroupName = groupName.replace(/[<>:"\/\\|?*]/g, "_");
-          
-          // Determine contact name based on naming strategy
-          let displayName = '';
-          let lastName = '';
-          let firstName = '';
-          
-          if (namingStrategy === 'sequential') {
-            // Sequential numbering: GroupName_1, GroupName_2, etc.
-            firstName = `${sanitizedGroupName}_${paddedIndex}`;
-            lastName = '';
-            displayName = firstName;
-          } else if (namingStrategy === 'mixed') {
-            // Mixed: Group name + number as first name, column data as last name
-            firstName = `${sanitizedGroupName}_${paddedIndex}`;
-            lastName = contact.lastName || '';
-            displayName = lastName ? `${firstName} ${lastName}` : firstName;
-          } else {
-            // Use column data if available
-            if (contact.firstName || contact.lastName) {
-              firstName = contact.firstName || '';
-              lastName = contact.lastName || '';
-              displayName = `${firstName} ${lastName}`.trim();
-            } else {
-              // Fallback to sequential if no column data
-              firstName = `${sanitizedGroupName}_${paddedIndex}`;
-              lastName = '';
-              displayName = firstName;
-            }
-          }
-
-          // Format phone number
-          const formattedPhone = formatPhone(contact.phone, countryCode);
-
-          vcf += "BEGIN:VCARD\n";
-          vcf += "VERSION:3.0\n";
-          vcf += `N:${escapeVcard(lastName)};${escapeVcard(firstName)};;;\n`;
-          vcf += `FN:${escapeVcard(displayName)}\n`;
-          vcf += `TEL;TYPE=CELL:${formattedPhone}\n`;
-          
-          if (contact.email && contact.email.trim()) {
-            vcf += `EMAIL:${escapeVcard(contact.email.trim())}\n`;
-          }
-          
-          vcf += `X-WhatsApp-Group:${escapeVcard(sanitizedGroupName)}\n`;
-          vcf += "END:VCARD\n\n";
-          validContacts++;
-        } catch (error) {
-          console.error("Error creating VCF entry:", error);
-        }
-      }
-    });
-
-    if (validContacts === 0) {
-      throw new Error("No valid phone numbers found");
-    }
-
-    const strategyText = namingStrategy === 'sequential' 
-      ? 'with sequential numbering' 
-      : namingStrategy === 'mixed'
-      ? 'with mixed naming (group + sequential first names, column last names)'
-      : 'using column data';
-    showStatus(
-      "success",
-      `Successfully created VCF with ${validContacts} contacts ${strategyText} out of ${contactsData.length} total records.`,
-    );
-    return vcf;
+    if (valid === 0) throw new Error("No valid phone numbers found");
+    showStatus("success", successMessage(valid, contactsData.length, naming.strategy));
+    return parts.join("");
   }
 
   function showStatus(type, message) {
@@ -457,124 +636,80 @@ document.addEventListener("DOMContentLoaded", () => {
 
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
-
     try {
       if (!currentData) {
         showStatus("error", "Please select an Excel or CSV file.");
         return;
       }
-
       if (!phoneColumnSelector.value) {
-        showStatus(
-          "error",
-          "Please select the column containing phone numbers.",
-        );
+        showStatus("error", "Please select the column containing phone numbers.");
         return;
       }
-
-      if (!groupNameInput.value.trim()) {
+      const trimmedGroup = groupNameInput.value.trim();
+      if (!trimmedGroup) {
         showStatus("error", "Please enter a group name.");
         return;
       }
 
       submitBtn.disabled = true;
-      submitBtn.innerHTML = '<span class="button-content">Processing...</span>';
+      submitBtn.textContent = "Processing...";
 
-      const phoneColumnIndex = parseInt(phoneColumnSelector.value);
-      const firstNameColumnIndex = firstNameColumnSelector.value ? parseInt(firstNameColumnSelector.value) : null;
-      const lastNameColumnIndex = lastNameColumnSelector.value ? parseInt(lastNameColumnSelector.value) : null;
-      const emailColumnIndex = emailColumnSelector.value ? parseInt(emailColumnSelector.value) : null;
-      const rawData = currentData;
+      const rows = currentData;
+      if (rows.length === 0) throw new Error("No valid data found in selected columns");
+      const cols = {
+        phone: parseInt(phoneColumnSelector.value, 10),
+        first: optionalColumn(firstNameColumnSelector),
+        last: optionalColumn(lastNameColumnSelector),
+        email: optionalColumn(emailColumnSelector),
+      };
+      const naming = makeNaming(trimmedGroup);
+      const batchKind = checkedValue(batchTypeRadios, "");
+      if (!batchKind) throw new Error("Please select a batch type");
+      const downloadName = groupNameInput.value;
 
-      // Transform raw data into contact objects
-      const contactsData = rawData
-        .map((row) => {
-          row = Array.isArray(row) ? row : [];
-          const contact = {
-            phone: row[phoneColumnIndex],
-            firstName: firstNameColumnIndex !== null ? (row[firstNameColumnIndex] || '').toString().trim() : '',
-            lastName: lastNameColumnIndex !== null ? (row[lastNameColumnIndex] || '').toString().trim() : '',
-            email: emailColumnIndex !== null ? (row[emailColumnIndex] || '').toString().trim() : ''
-          };
-          return contact;
-        });
-
-      if (contactsData.length === 0) {
-        throw new Error("No valid data found in selected columns");
-      }
-
-      const batchType = document.querySelector(
-        'input[name="batch-type"]:checked',
-      )?.value;
-      if (!batchType) {
-        throw new Error("Please select a batch type");
-      }
-
-      if (batchType === "single") {
-        const vcfContent = createVcfContacts(contactsData);
-        const blob = new Blob([vcfContent], {
-          type: "text/vcard;charset=utf-8",
-        });
-        ContactFiles.downloadBlob(blob, `${groupNameInput.value}_contacts.vcf`);
-      } else if (batchType === "range") {
-        const start = parseInt(rangeStart.value) - 1;
-        const end = parseInt(rangeEnd.value);
-
-        if (
-          isNaN(start) ||
-          isNaN(end) ||
-          start < 0 ||
-          end <= start ||
-          end > contactsData.length
-        ) {
+      if (batchKind === "single") {
+        const written = writeRows(rows, 0, rows.length, cols, naming);
+        if (!written.valid) throw new Error("No valid phone numbers found");
+        showStatus("success", successMessage(written.valid, rows.length, naming.strategy));
+        ContactFiles.downloadBlob(new Blob([written.text], { type: "text/vcard;charset=utf-8" }), `${downloadName}_contacts.vcf`);
+      } else if (batchKind === "range") {
+        const start = parseInt(rangeStart.value, 10) - 1;
+        const end = parseInt(rangeEnd.value, 10);
+        if (isNaN(start) || isNaN(end) || start < 0 || end <= start || end > rows.length) {
           throw new Error("Invalid range values");
         }
-
-        const rangeContacts = contactsData.slice(start, end);
-        const vcfContent = createVcfContacts(rangeContacts, start);
-        const blob = new Blob([vcfContent], {
-          type: "text/vcard;charset=utf-8",
-        });
+        const written = writeRows(rows, start, end, cols, naming);
+        if (!written.valid) throw new Error("No valid phone numbers found");
+        showStatus("success", successMessage(written.valid, end - start, naming.strategy));
         ContactFiles.downloadBlob(
-          blob,
-          `${groupNameInput.value}_${start + 1}-${end}_contacts.vcf`,
+          new Blob([written.text], { type: "text/vcard;charset=utf-8" }),
+          `${downloadName}_${start + 1}-${end}_contacts.vcf`,
         );
-      } else if (batchType === "batch") {
-        const size = parseInt(batchSize.value);
-        if (isNaN(size) || size <= 0 || size > contactsData.length) {
-          throw new Error("Invalid batch size");
-        }
-
-        if (!contactsData.some(contact => validatePhoneNumber(contact.phone))) {
-          throw new Error("No valid phone numbers found");
-        }
+      } else if (batchKind === "batch") {
+        const size = parseInt(batchSize.value, 10);
+        if (isNaN(size) || size <= 0 || size > rows.length) throw new Error("Invalid batch size");
         const files = [];
-
-        for (let i = 0; i < contactsData.length; i += size) {
-          const batch = contactsData.slice(i, i + size);
-          if (!batch.some(contact => validatePhoneNumber(contact.phone))) continue;
-          const vcfContent = createVcfContacts(batch, i);
-          const batchNum = Math.floor(i / size) + 1;
+        let valid = 0;
+        for (let index = 0; index < rows.length; index += size) {
+          const end = Math.min(index + size, rows.length);
+          const written = writeRows(rows, index, end, cols, naming);
+          if (!written.valid) continue;
+          valid += written.valid;
           files.push({
-            name: `${groupNameInput.value}_batch${batchNum}_contacts.vcf`,
-            content: vcfContent,
+            name: `${downloadName}_batch${Math.floor(index / size) + 1}_contacts.vcf`,
+            content: written.text,
           });
         }
-
-        const zipContent = await ContactFiles.createZip(files);
-        ContactFiles.downloadBlob(zipContent, `${groupNameInput.value}_contacts.zip`);
+        if (!files.length) throw new Error("No valid phone numbers found");
+        showStatus("success", successMessage(valid, rows.length, naming.strategy));
+        ContactFiles.downloadBlob(await ContactFiles.createZip(files), `${downloadName}_contacts.zip`);
       }
     } catch (error) {
       console.error("Processing error:", error);
-      showStatus(
-        "error",
-        error.message ||
-          "Error processing file. Please check your inputs and try again.",
-      );
+      showStatus("error", error.message || "Error processing file. Please check your inputs and try again.");
     } finally {
       submitBtn.disabled = false;
-      submitBtn.innerHTML =
-        '<span class="button-content"><span class="icon">📤</span> Generate VCF</span>';
+      submitBtn.innerHTML = '<span class="button-content"><span class="icon">📤</span> Generate VCF</span>';
     }
   });
 });
