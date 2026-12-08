@@ -91,6 +91,36 @@ test('invalid-only batches do not prevent valid later batches from exporting', a
   p.close();
 });
 
+test('carriage-return CSV rows stay on the same grid as quoted fields', async () => {
+  const p = await page();
+  await selectCsv(p, 'Phone,Name\r1234567890,"Ada, ""Example"""\r');
+  await p.submit();
+  expect(await p.files[0].blob.text()).toContain('FN:Ada\\, "Example"');
+  p.close();
+});
+
+test('excel keeps blank source rows and ignores later sheets', async () => {
+  const p = await page();
+  const book = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([
+    ['Phone', 'Name'],
+    ['', 'Blank'],
+    [1234567890, 'Ada'],
+  ]), 'Contacts');
+  XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([['Phone'], [9999999999]]), 'Other');
+  const bytes = XLSX.write(book, { type: 'array', bookType: 'xlsx' });
+  await p.api.handleFile({ name: 'contacts.xlsx', arrayBuffer: async () => bytes });
+  const doc = p.window.document;
+  doc.getElementById('phone-column-selector').value = '0';
+  doc.getElementById('first-name-column-selector').value = '1';
+  doc.querySelector('input[name="naming-strategy"][value="sequential"]').checked = true;
+  await p.submit();
+  const text = await p.files[0].blob.text();
+  expect(text).toContain('FN:Team_002');
+  expect(text).not.toContain('9999999999');
+  p.close();
+});
+
 test('column selectors include columns beyond Z', async () => {
   const p = await page();
   await p.api.handleFile({ name: 'wide.csv', text: async () => Array.from({length: 28}, (_, i) => `Header${i}`).join(',') + '\n' + Array(28).fill('1234567890').join(',') });
